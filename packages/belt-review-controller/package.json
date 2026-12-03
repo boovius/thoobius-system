@@ -1,0 +1,9 @@
+{
+  "name": "@thoobius/belt-review-controller",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": { "build": "tsc -p tsconfig.json", "test": "vitest run" },
+  "dependencies": { "@thoobius/workflow-controller-core": "file:../workflow-controller-core" },
+  "devDependencies": { "@types/node": "^24.0.0", "typescript": "^5.9.0", "vitest": "^3.2.0" }
+}
