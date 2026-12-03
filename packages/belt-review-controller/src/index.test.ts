@@ -17,7 +17,7 @@ const kayleeChild = { runId: "run-k1", childSessionKey: "agent:kaylee:subagent:1
 const tankChild = { runId: "run-t1", childSessionKey: "agent:tank:subagent:1" };
 
 const start = (extra: Partial<Parameters<typeof startFlow>[0]> = {}) =>
-  recordDispatch(startFlow({ id: "belt-176", prUrl, headSha: sha1, baseRef: "main", ...extra }), kayleeChild);
+  recordDispatch(startFlow({ id: "belt-176", prUrl, headSha: sha1, baseRef: "main", reviewerLogin: "thoobius", ...extra }), kayleeChild);
 
 function evidence(flow: Flow, verdict: Verdict, over: Partial<PrEvidence> = {}, reviewId = 1): PrEvidence {
   return {
@@ -88,7 +88,7 @@ describe("child correlation", () => {
   });
 
   it("ignores completions before a child is recorded", () => {
-    const flow = startFlow({ id: "f", prUrl, headSha: sha1, baseRef: "main" });
+    const flow = startFlow({ id: "f", prUrl, headSha: sha1, baseRef: "main", reviewerLogin: "thoobius" });
     expect(acceptReview(flow, kayleeChild, blockers(flow), evidence(flow, "blockers")).applied).toBe(false);
   });
 
@@ -107,6 +107,13 @@ describe("child correlation", () => {
 });
 
 describe("posted review verification", () => {
+  it("fails closed without a configured reviewer login", () => {
+    expect(() => startFlow({ id: "f", prUrl, headSha: sha1, baseRef: "main", reviewerLogin: "" })).toThrow(/reviewer login/);
+    const missing = { id: "f", prUrl, headSha: sha1, baseRef: "main" } as Parameters<typeof startFlow>[0];
+    expect(() => startFlow(missing)).toThrow(/reviewer login/);
+    const legacy = { ...start(), reviewerLogin: undefined } as unknown as Flow;
+    expect(acceptReview(legacy, kayleeChild, blockers(legacy), evidence(legacy, "blockers")).flow.phase).toBe("paused");
+  });
   const pausedFor = (flow: Flow, over: Partial<PrEvidence>, result = blockers(flow), posted: Verdict = result.verdict as Verdict) => {
     const t = acceptReview(flow, kayleeChild, result, { ...evidence(flow, posted), ...over });
     expect(t.flow.phase).toBe("paused");
@@ -256,16 +263,46 @@ describe("attempt uniqueness, pause and resume", () => {
     expect(r.applied).toBe(false);
   });
 
+  it("records a matching completion received during pause, so reattach cannot wait forever", () => {
+    const flow = pause(start(), "operator hold");
+    expect(acceptReview(flow, { runId: "other", childSessionKey: "other" }, blockers(flow), evidence(flow, "blockers")).applied).toBe(false);
+    const done = acceptReview(flow, kayleeChild, blockers(flow), evidence(flow, "blockers"));
+    expect(done.applied).toBe(true);
+    expect(done.flow).toMatchObject({ phase: "paused", assignment: { completed: true } });
+    expect(resume(done.flow, { action: "reattach", reason: "x", evidence: evidence(done.flow, "blockers") }).applied).toBe(false);
+    expect(acceptReview(done.flow, kayleeChild, blockers(flow), evidence(flow, "blockers")).applied).toBe(false);
+    const fixing = pause(toFixing(), "operator hold");
+    const fixed = acceptFix(fixing, tankChild,
+      { dispatchId: fixing.assignment!.dispatchId, baseSha: sha1, pushedSha: sha2 },
+      { headSha: sha2, open: true, baseRef: "main", mergeable: true });
+    expect(fixed.flow.assignment?.completed).toBe(true);
+  });
+
   it("refuses to resume a closed PR, and a moved head without ancestry", () => {
     const paused = pause(start(), "hold");
     expect(resume(paused, { action: "reattach", reason: "x", evidence: { headSha: sha1, open: false, baseRef: "main", mergeable: true } }).applied).toBe(false);
     expect(resume(paused, { action: "reattach", reason: "x", evidence: { headSha: sha3, open: true, baseRef: "main", mergeable: true } }).applied).toBe(false);
-    const ok = resume(paused, {
+    const reattach = resume(paused, {
       action: "reattach", reason: "x",
+      evidence: { headSha: sha3, open: true, baseRef: "main", mergeable: true, compare: { baseSha: sha1, headSha: sha3, status: "ahead" } },
+    });
+    expect(reattach.applied).toBe(false);
+    const ok = resume(paused, {
+      action: "redispatch", reason: "x",
       evidence: { headSha: sha3, open: true, baseRef: "main", mergeable: true, compare: { baseSha: sha1, headSha: sha3, status: "ahead" } },
     });
     expect(ok.flow).toMatchObject({ phase: "awaiting_review", headSha: sha3 });
     expect(ok.flow.assignment).toMatchObject({ role: "kaylee", headSha: sha3, attempt: 1 });
+  });
+
+  it("counts a moved fix head as a fix round and enforces the round limit", () => {
+    const fixing = pause(toFixing(), "bad Tank result");
+    const moved = { headSha: sha2, open: true, baseRef: "main", mergeable: true,
+      compare: { baseSha: sha1, headSha: sha2, status: "ahead" } };
+    const resumed = resume(fixing, { action: "redispatch", reason: "inspect push", evidence: moved });
+    expect(resumed.flow).toMatchObject({ phase: "awaiting_review", headSha: sha2, fixRounds: 1 });
+    const capped = { ...fixing, maxFixRounds: 0 };
+    expect(resume(capped, { action: "redispatch", reason: "inspect push", evidence: moved }).applied).toBe(false);
   });
 
   it("only permits bounded model-suggested recovery", () => {
@@ -285,7 +322,7 @@ describe("journal", () => {
 
   it("persists checkpoints with revision checks", () => withDir((path) => {
     const journal = new FlowJournal(path);
-    const flow = startFlow({ id: "belt-176", prUrl, headSha: sha1, baseRef: "main" });
+    const flow = startFlow({ id: "belt-176", prUrl, headSha: sha1, baseRef: "main", reviewerLogin: "thoobius" });
     journal.append("started", flow, null);
     const dispatched = recordDispatch(flow, kayleeChild);
     journal.append("dispatched", dispatched, flow.revision);
@@ -297,7 +334,7 @@ describe("journal", () => {
 
   it("recovers from a torn trailing line: reads last valid entry, repairs on append, keeps the fragment", () => withDir((path) => {
     const journal = new FlowJournal(path);
-    const flow = startFlow({ id: "belt-176", prUrl, headSha: sha1, baseRef: "main" });
+    const flow = startFlow({ id: "belt-176", prUrl, headSha: sha1, baseRef: "main", reviewerLogin: "thoobius" });
     journal.append("started", flow, null);
     const full = readFileSync(path, "utf8");
     appendFileSync(path, full.slice(0, 40)); // partial second entry, no newline
@@ -312,7 +349,7 @@ describe("journal", () => {
 
   it("repairs a complete final entry that lost its newline without quarantining it", () => withDir((path) => {
     const journal = new FlowJournal(path);
-    const flow = startFlow({ id: "belt-176", prUrl, headSha: sha1, baseRef: "main" });
+    const flow = startFlow({ id: "belt-176", prUrl, headSha: sha1, baseRef: "main", reviewerLogin: "thoobius" });
     journal.append("started", flow, null);
     writeFileSync(path, readFileSync(path, "utf8").trimEnd());
     const next = pause(flow, "x");
@@ -323,7 +360,7 @@ describe("journal", () => {
 
   it("fails closed on corruption before the final line", () => withDir((path) => {
     const journal = new FlowJournal(path);
-    const flow = startFlow({ id: "belt-176", prUrl, headSha: sha1, baseRef: "main" });
+    const flow = startFlow({ id: "belt-176", prUrl, headSha: sha1, baseRef: "main", reviewerLogin: "thoobius" });
     journal.append("started", flow, null);
     const good = readFileSync(path, "utf8");
     writeFileSync(path, `{"bad\n${good}`);

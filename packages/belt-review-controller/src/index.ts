@@ -26,8 +26,8 @@ export type Flow = {
   headSha: string;
   /** Base branch pinned at start; any change pauses the flow. */
   baseRef: string;
-  /** If set, the posted review must be authored by this login. */
-  reviewerLogin?: string;
+  /** Posted review must be authored by this login. */
+  reviewerLogin: string;
   fixRounds: number;
   maxFixRounds: number;
   /** Attempts used per step, keyed `role:headSha`. Bounds retries. */
@@ -93,7 +93,7 @@ function validSha(value: string): boolean {
 }
 
 function requireText(value: string, label: string): void {
-  if (!value.trim()) throw new Error(`${label} is required`);
+  if (typeof value !== "string" || !value.trim()) throw new Error(`${label} is required`);
 }
 
 function escapeRegExp(value: string): string {
@@ -141,12 +141,13 @@ function nextAssignment(
 
 export function startFlow(input: {
   id: string; prUrl: string; headSha: string; baseRef: string;
-  reviewerLogin?: string; maxFixRounds?: number; maxStepAttempts?: number;
+  reviewerLogin: string; maxFixRounds?: number; maxStepAttempts?: number;
 }): Flow {
   requireText(input.id, "flow id");
   requireText(input.prUrl, "PR URL");
   requireText(input.headSha, "head SHA");
   requireText(input.baseRef, "base ref");
+  requireText(input.reviewerLogin, "reviewer login");
   parsePrUrl(input.prUrl);
   if (!validSha(input.headSha)) throw new Error("head SHA must be a full 40-character hex SHA");
   const maxFixRounds = input.maxFixRounds ?? 3;
@@ -160,7 +161,7 @@ export function startFlow(input: {
   const flow: Flow = {
     id: input.id, prUrl: input.prUrl, revision: 0,
     phase: "awaiting_review", headSha: input.headSha, baseRef: input.baseRef,
-    ...(input.reviewerLogin ? { reviewerLogin: input.reviewerLogin } : {}),
+    reviewerLogin: input.reviewerLogin,
     fixRounds: 0, maxFixRounds, attempts: {}, maxStepAttempts,
   };
   const first = nextAssignment(flow, "kaylee", flow.headSha)!;
@@ -206,6 +207,17 @@ function currentChild(flow: Flow, role: Role, phase: WaitingPhase, event: ChildE
   return undefined;
 }
 
+/** A one-shot child completion received during a pause must not be re-awaited. */
+function pausedCompletion(flow: Flow, role: Role, phase: WaitingPhase, event: ChildEvent): Transition | undefined {
+  if (flow.phase !== "paused") return undefined;
+  if (flow.resumePhase !== phase || flow.assignment?.role !== role || !flow.assignment.child ||
+      !completionMatchesChild(flow.assignment.child, event) || flow.assignment.completed) {
+    return ignored(flow, "flow is paused; completion not from an outstanding child");
+  }
+  return applied({ ...flow, revision: flow.revision + 1,
+    assignment: { ...flow.assignment, completed: true } }, "matching completion received while paused; redispatch required");
+}
+
 function prStateProblem(flow: Flow, evidence: PrEvidence): string | undefined {
   if (!validSha(evidence.headSha)) return "invalid PR head evidence";
   if (!evidence.open) return "PR is no longer open";
@@ -214,6 +226,8 @@ function prStateProblem(flow: Flow, evidence: PrEvidence): string | undefined {
 }
 
 export function acceptReview(flow: Flow, event: ChildEvent, result: ReviewResult, evidence: PrEvidence): Transition {
+  const paused = pausedCompletion(flow, "kaylee", "awaiting_review", event);
+  if (paused) return paused;
   const skip = currentChild(flow, "kaylee", "awaiting_review", event);
   if (skip) return ignored(flow, skip);
   const assignment = flow.assignment!;
@@ -231,7 +245,7 @@ export function acceptReview(flow: Flow, event: ChildEvent, result: ReviewResult
   const reviewId = reviewIdFromUrl(flow.prUrl, result.reviewUrl);
   if (!review || reviewId === undefined || review.id !== reviewId) return bad("posted review not bound to reported review URL");
   if (!REVIEW_STATES.includes(review.state)) return bad("posted review is not submitted");
-  if (flow.reviewerLogin && review.login !== flow.reviewerLogin) return bad("posted review author not allowed");
+  if (!flow.reviewerLogin || review.login !== flow.reviewerLogin) return bad("posted review author not allowed");
   if (review.commitSha !== flow.headSha) return bad("posted review not verified at exact head");
   const marker = parseMarker(review.body);
   if (!marker || marker.dispatch !== assignment.dispatchId || marker.head !== flow.headSha) {
@@ -260,6 +274,8 @@ export function acceptReview(flow: Flow, event: ChildEvent, result: ReviewResult
 }
 
 export function acceptFix(flow: Flow, event: ChildEvent, result: FixResult, evidence: PrEvidence): Transition {
+  const paused = pausedCompletion(flow, "tank", "awaiting_fix", event);
+  if (paused) return paused;
   const skip = currentChild(flow, "tank", "awaiting_fix", event);
   if (skip) return ignored(flow, skip);
   const bad = (reason: string) => applied(pause(flow, reason, { completed: true }), reason);
@@ -289,7 +305,7 @@ export type ResumeAction = "reattach" | "redispatch";
  * Human/controller resume from `paused`, after re-reading evidence.
  * - `reattach`: the outstanding child is still running; keep its identity.
  * - `redispatch`: bump the step attempt (new dispatch id, no child) within the retry budget.
- * If the PR head moved, only an ancestry-verified descendant resumes, as a fresh Kaylee review.
+ * If the PR head moved, explicit redispatch and verified ancestry start a fresh Kaylee review.
  */
 export function resume(flow: Flow, input: { action: ResumeAction; reason: string; evidence: PrEvidence }): Transition {
   requireText(input.reason, "resume reason");
@@ -300,14 +316,17 @@ export function resume(flow: Flow, input: { action: ResumeAction; reason: string
   const base: Flow = { ...flow, revision: flow.revision + 1, pauseReason: undefined, resumePhase: undefined };
 
   if (evidence.headSha !== flow.headSha) {
+    if (input.action === "reattach") return ignored(flow, "cannot reattach: head moved; redispatch explicitly");
     const compare = evidence.compare;
     if (!compare || compare.baseSha !== flow.headSha || compare.headSha !== evidence.headSha || compare.status !== "ahead") {
       return ignored(flow, "cannot resume: PR head moved without verified ancestry");
     }
+    const movedFix = flow.resumePhase === "awaiting_fix" ? 1 : 0;
+    if (flow.fixRounds + movedFix > flow.maxFixRounds) return ignored(flow, "cannot resume: fix-round limit reached");
     const planned = nextAssignment(base, "kaylee", evidence.headSha);
     if (!planned) return ignored(flow, "cannot resume: step retry budget exhausted");
     return applied({
-      ...base, phase: "awaiting_review", headSha: evidence.headSha, reviewUrl: undefined,
+      ...base, phase: "awaiting_review", headSha: evidence.headSha, fixRounds: flow.fixRounds + movedFix, reviewUrl: undefined,
       attempts: planned.attempts, assignment: planned.assignment,
     });
   }
